@@ -1,6 +1,6 @@
 # Iso-Net Indicator (Cinnamon applet)
 
-A small panel applet for Linux Mint Cinnamon that shows whether your special **Iso-Net** connection is:
+I created a small panel applet for Linux Mint Cinnamon that shows whether your special **Iso-Net** connection is:
 
 - **Offline** (no active ethernet/wifi) <img width="64" height="28" alt="image" src="https://github.com/user-attachments/assets/48e17acd-4854-43d7-9802-baf3b3c16c54" />
 
