@@ -21,8 +21,12 @@ const ICON_CONNECTED = 'network-workgroup-symbolic';
 // CHANGE THIS TO THE NAME OF YOUR Iso-Net CONNECTION
 const CONNECTION_NAME = 'Iso-Net';
 
-// Only ethernet and wifi count as "real" connections (ignore bridge, loopback, vpn, docker, etc.)
-const REAL_CONNECTION_TYPES = ['802-3-ethernet', '802-11-wireless', 'ethernet', 'wifi'];
+// Only real user ethernet/wifi devices count (ignore bridge, loopback, vpn, docker veth, etc.)
+const REAL_DEVICE_TYPES = ['ethernet', 'wifi', '802-3-ethernet', '802-11-wireless'];
+
+// Poll as a backup: Gio.NetworkMonitor often stays "available" while Docker
+// bridges/veths are up, so wired disconnect alone may not emit network-changed.
+const POLL_SECONDS = 3;
 
 function byteArrayToString(byteArray) {
     if (!byteArray || byteArray.length === 0) return '';
@@ -30,11 +34,23 @@ function byteArrayToString(byteArray) {
     return String.fromCharCode.apply(null, byteArray);
 }
 
+function isRealUserDevice(type, state) {
+    // Externally managed devices (docker veth, libvirt bridges, etc.) report
+    // "connected (externally)" — those must not count as online ethernet/wifi.
+    if (!state || state.trim().toLowerCase() !== 'connected') {
+        return false;
+    }
+    let t = (type || '').trim().toLowerCase();
+    return REAL_DEVICE_TYPES.indexOf(t) >= 0;
+}
+
 function checkConnectionState() {
     try {
         // 1. Check connectivity first — "none" = not connected to any network
+        // NOTE: GLib.spawn_command_line_sync does not run a shell, so do not
+        // append shell redirects like 2>/dev/null (they become literal args).
         let [okConn, stdoutConn, , exitConn] = GLib.spawn_command_line_sync(
-            'nmcli -t networking connectivity 2>/dev/null'
+            'nmcli -t networking connectivity'
         );
         if (okConn && exitConn === 0) {
             let connectivity = byteArrayToString(stdoutConn).trim().toLowerCase();
@@ -43,22 +59,25 @@ function checkConnectionState() {
             }
         }
 
-        // 2. Get active connection(s) with TYPE — only ethernet/wifi count (not bridge, loopback, vpn, docker, etc.)
-        let [okActive, stdoutActive, , exitActive] = GLib.spawn_command_line_sync(
-            'nmcli -t -f NAME,TYPE con show --active'
+        // 2. Real user devices only — STATE must be exactly "connected"
+        // (not "connected (externally)" from docker/veth/libvirt).
+        let [okDev, stdoutDev, , exitDev] = GLib.spawn_command_line_sync(
+            'nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status'
         );
-        if (!okActive || exitActive !== 0) {
-            return { state: 'offline', reason: 'Could not get active connection' };
+        if (!okDev || exitDev !== 0) {
+            return { state: 'offline', reason: 'Could not get device status' };
         }
+
         let activeNames = [];
-        byteArrayToString(stdoutActive).split('\n').forEach(function (line) {
+        byteArrayToString(stdoutDev).split('\n').forEach(function (line) {
+            if (!line || line.length === 0) return;
             let parts = line.split(':');
-            if (parts.length >= 2) {
-                let name = parts[0].trim();
-                let type = (parts[1] || '').trim().toLowerCase();
-                if (name.length > 0 && REAL_CONNECTION_TYPES.indexOf(type) >= 0) {
-                    activeNames.push(name);
-                }
+            if (parts.length < 4) return;
+            let type = parts[1];
+            let state = parts[2];
+            let connection = parts.slice(3).join(':').trim(); // names may contain ':'
+            if (connection.length > 0 && isRealUserDevice(type, state)) {
+                activeNames.push(connection);
             }
         });
 
@@ -118,8 +137,16 @@ MyApplet.prototype = {
         this._networkMonitor = Gio.NetworkMonitor.get_default();
         this._networkChangedId = this._networkMonitor.connect(
             'network-changed',
-            (monitor, available) => {
+            () => {
                 this._update();
+            }
+        );
+        this._timerId = GLib.timeout_add_seconds(
+            GLib.PRIORITY_DEFAULT,
+            POLL_SECONDS,
+            () => {
+                this._update();
+                return GLib.SOURCE_CONTINUE;
             }
         );
         this._update();
@@ -141,6 +168,10 @@ MyApplet.prototype = {
     },
 
     on_applet_removed_from_panel: function () {
+        if (this._timerId) {
+            GLib.source_remove(this._timerId);
+            this._timerId = 0;
+        }
         if (this._networkMonitor && this._networkChangedId) {
             this._networkMonitor.disconnect(this._networkChangedId);
             this._networkChangedId = 0;
